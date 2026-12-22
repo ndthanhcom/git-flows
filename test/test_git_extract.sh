@@ -295,7 +295,90 @@ function test_preserve_dates() {
     assert_eq "$author_ts" "$committer_ts" "committer date should match author date when --preserve-dates is set"
 }
 
-function test_mid_history_check_blocks_preexisting_file_on_blank_repo() {
+function test_mid_history_base_modes_all_start_touched() {
+    # shellcheck disable=SC1091
+    source "${MBF_HOME}/framework.sh"
+    mbf::use git_extract
+
+    local work src dst_all dst_start dst_touched
+    mbf::exec::tmpdir work
+    src="${work}/src"
+    dst_all="${work}/dst-all"
+    dst_start="${work}/dst-start"
+    dst_touched="${work}/dst-touched"
+    _make_sample_repo "$src"
+
+    # c3 modifies core.txt (existed in c2); add c4 touching core.txt and adding new.txt
+    local c3
+    c3="$(git -C "$src" rev-parse HEAD)"
+    printf 'core v3\n' >> "${src}/core.txt"
+    printf 'new file\n' > "${src}/new.txt"
+    git -C "$src" add core.txt new.txt
+    git -C "$src" commit -q -m "c4: edit core and add new"
+
+    # 1. --base all: base snapshot from c2 (README.txt + core.txt v1), then c3 + c4 = 3 commits
+    mbf::git_extract::run --base all --name "T" --email "t@e.com" --no-prompt "$src" "$dst_all" "$c3"
+    assert_eq "3" "$(git -C "$dst_all" rev-list --count HEAD)" "--base all should create base + c3 + c4"
+    assert_file_exists "${dst_all}/README.txt" "--base all should include untouched README.txt"
+    assert_file_exists "${dst_all}/core.txt"
+    assert_file_exists "${dst_all}/new.txt"
+
+    # 2. --base start: base snapshot at c3 (preserving c3 message), then c4 = 2 commits
+    mbf::git_extract::run --base start --name "T" --email "t@e.com" --no-prompt "$src" "$dst_start" "$c3"
+    assert_eq "2" "$(git -C "$dst_start" rev-list --count HEAD)" "--base start should create c3 base + c4"
+    assert_file_exists "${dst_start}/README.txt"
+    assert_file_exists "${dst_start}/new.txt"
+    assert_contains "$(git -C "$dst_start" log --reverse --format=%s | head -n 1)" "c3: update core" "--base start should preserve start commit message"
+
+    # 3. --base touched: base snapshot has ONLY core.txt from c2 (NOT README.txt), then c3 + c4 = 3 commits
+    mbf::git_extract::run --base touched --name "T" --email "t@e.com" --no-prompt "$src" "$dst_touched" "$c3"
+    assert_eq "3" "$(git -C "$dst_touched" rev-list --count HEAD)" "--base touched should create minimal base + c3 + c4"
+    assert_file_not_exists "${dst_touched}/README.txt" "--base touched must NOT copy untouched README.txt"
+    assert_file_exists "${dst_touched}/core.txt"
+    assert_file_exists "${dst_touched}/new.txt"
+}
+
+function test_only_new_exclude_and_force() {
+    # shellcheck disable=SC1091
+    source "${MBF_HOME}/framework.sh"
+    mbf::use git_extract
+
+    local work src dst_new dst_exc dst_force
+    mbf::exec::tmpdir work
+    src="${work}/src"
+    dst_new="${work}/dst-only-new"
+    dst_exc="${work}/dst-exclude"
+    dst_force="${work}/dst-force"
+    _make_sample_repo "$src"
+
+    # c3 modifies core.txt (pre-existing); c4 edits core.txt and adds mod.txt
+    local c3
+    c3="$(git -C "$src" rev-parse HEAD)"
+    printf 'core v3\n' >> "${src}/core.txt"
+    printf 'mod v1\n' > "${src}/mod.txt"
+    git -C "$src" add core.txt mod.txt
+    git -C "$src" commit -q -m "c4: edit core and add mod"
+
+    # 1. --only-new: skips pre-existing core.txt and extracts only mod.txt cleanly
+    mbf::git_extract::run --only-new --name "T" --email "t@e.com" --no-prompt "$src" "$dst_new" "$c3"
+    assert_eq "1" "$(git -C "$dst_new" rev-list --count HEAD)" "--only-new should extract only commit with new file"
+    assert_file_exists "${dst_new}/mod.txt"
+    assert_file_not_exists "${dst_new}/core.txt"
+
+    # 2. --exclude core.txt: excludes core.txt explicitly so mid-history check passes
+    mbf::git_extract::run --exclude core.txt --name "T" --email "t@e.com" --no-prompt "$src" "$dst_exc" "$c3"
+    assert_eq "1" "$(git -C "$dst_exc" rev-list --count HEAD)" "--exclude should omit core.txt changes"
+    assert_file_exists "${dst_exc}/mod.txt"
+    assert_file_not_exists "${dst_exc}/core.txt"
+
+    # 3. --force: bypasses pre-flight check and proceeds to git am (which hits patch conflict on blank repo)
+    local out rc=0
+    out="$(mbf::git_extract::run --force --name "T" --email "t@e.com" --no-prompt "$src" "$dst_force" "$c3" 2>&1)" || rc=$?
+    assert_eq "1" "$rc" "--force should bypass pre-flight and fail at git am"
+    assert_contains "$out" "Patch conflict encountered" "--force should reach git am instead of pre-flight block"
+}
+
+function test_mid_history_defaults_to_base_start_on_blank_repo() {
     # shellcheck disable=SC1091
     source "${MBF_HOME}/framework.sh"
     mbf::use git_extract
@@ -303,19 +386,18 @@ function test_mid_history_check_blocks_preexisting_file_on_blank_repo() {
     local work src dst
     mbf::exec::tmpdir work
     src="${work}/src"
-    dst="${work}/dst-mid"
+    dst="${work}/dst-mid-default"
     _make_sample_repo "$src"
 
-    # c3 modifies core.txt which already existed in c2 (c3^)
-    local c3 out rc=0
+    # c3 modifies core.txt which already existed in c2 (c3^); omitting --base should default to --base start
+    local c3 out
     c3="$(git -C "$src" rev-parse HEAD)"
-    out="$(mbf::git_extract::run --name "T" --email "t@e.com" --no-prompt "$src" "$dst" "$c3" 2>&1)" || rc=$?
-    assert_eq "1" "$rc" "mid-history extraction modifying pre-existing file onto blank repo should fail fast"
-    assert_contains "$out" "core.txt" "error should name the pre-existing file"
-    if [ -d "$dst" ]; then
-        printf '    [FAIL] pre-flight failure should not create target directory\n' >&2
-        exit 1
-    fi
+    out="$(mbf::git_extract::run --name "T" --email "t@e.com" --no-prompt "$src" "$dst" "$c3" 2>&1)"
+    assert_contains "$out" "defaulting to --base start" "should log automatic fallback to --base start"
+    assert_eq "1" "$(git -C "$dst" rev-list --count HEAD)" "should create 1 base snapshot commit for c3"
+    assert_file_exists "${dst}/README.txt"
+    assert_file_exists "${dst}/core.txt"
+    assert_contains "$(git -C "$dst" log -1 --format=%s)" "c3: update core" "should preserve start commit message"
 }
 
 function test_missing_committer_identity_prompts_and_fails_cleanly_in_noninteractive() {
@@ -510,11 +592,21 @@ function test_cli_helper_and_completion() {
     assert_contains "$comp" "run" "completion should suggest run"
     assert_contains "$comp" "preview" "completion should suggest preview"
 
+    local flags base_opts
     flags="$(mbf::git_extract::cli --complete 3 mbf git_extract run "--")"
     assert_contains "$flags" "--first-parent" "completion should include --first-parent"
     assert_contains "$flags" "--preserve-dates" "completion should include --preserve-dates"
     assert_contains "$flags" "--allow-empty" "completion should include --allow-empty"
+    assert_contains "$flags" "--base" "completion should include --base"
+    assert_contains "$flags" "--only-new" "completion should include --only-new"
+    assert_contains "$flags" "--exclude" "completion should include --exclude"
+    assert_contains "$flags" "--force" "completion should include --force"
     assert_contains "$flags" "--path" "completion should include --path"
+
+    base_opts="$(mbf::git_extract::cli --complete 4 mbf git_extract run --base "")"
+    assert_contains "$base_opts" "all" "base completion should include all"
+    assert_contains "$base_opts" "start" "base completion should include start"
+    assert_contains "$base_opts" "touched" "base completion should include touched"
 }
 
 function test_plugin_install_and_export() {
