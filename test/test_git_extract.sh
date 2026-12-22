@@ -503,7 +503,7 @@ function test_binary_file_and_off_branch_warning() {
     cmp -s "${src}/blob.bin" "${dst}/blob.bin" || true
 }
 
-function test_skip_failed_ignores_conflicting_patches_and_continues() {
+function test_skip_failed_files_keeps_clean_files_in_mixed_commit() {
     # shellcheck disable=SC1091
     source "${MBF_HOME}/framework.sh"
     mbf::use git_extract
@@ -514,31 +514,29 @@ function test_skip_failed_ignores_conflicting_patches_and_continues() {
     dst="${work}/dst-skip"
     _make_sample_repo "$src"
 
-    # c3 modifies pre-existing core.txt (will fail on blank repo with --force);
-    # c4 adds ok1.txt (clean), c5 modifies core.txt again (will fail), c6 adds ok2.txt (clean)
+    # c3 modifies ONLY pre-existing core.txt (all files fail -> whole commit skipped);
+    # c4 modifies pre-existing core.txt (fails) AND adds ok_mixed.txt (succeeds -> commit kept with ok_mixed.txt!);
+    # c5 adds ok2.txt (clean -> commit kept)
     local c3
     c3="$(git -C "$src" rev-parse HEAD)"
 
-    printf 'ok1\n' > "${src}/ok1.txt"
-    git -C "$src" add ok1.txt
-    git -C "$src" commit -q -m "c4: add ok1"
-
     printf 'core v3\n' >> "${src}/core.txt"
-    git -C "$src" add core.txt
-    git -C "$src" commit -q -m "c5: edit core again"
+    printf 'mixed ok\n' > "${src}/ok_mixed.txt"
+    git -C "$src" add core.txt ok_mixed.txt
+    git -C "$src" commit -q -m "c4: mixed bad core and good ok_mixed"
 
     printf 'ok2\n' > "${src}/ok2.txt"
     git -C "$src" add ok2.txt
-    git -C "$src" commit -q -m "c6: add ok2"
+    git -C "$src" commit -q -m "c5: add ok2"
 
     local out
     out="$(mbf::git_extract::run --force --name "T" --email "t@e.com" --no-prompt "$src" "$dst" "$c3" 2>&1)"
-    assert_contains "$out" "Skipping failed patch" "should skip failed patches by default"
-    assert_contains "$out" "skipped 2 failed patch(es)" "should report 2 skipped patches (c3 and c5)"
-    assert_eq "2" "$(git -C "$dst" rev-list --count HEAD)" "the 2 clean commits (c4 and c6) should be applied"
-    assert_file_exists "${dst}/ok1.txt"
-    assert_file_exists "${dst}/ok2.txt"
-    assert_file_not_exists "${dst}/core.txt"
+    assert_contains "$out" "skipping failed file 'core.txt'" "should log per-file skip for core.txt"
+    assert_eq "2" "$(git -C "$dst" rev-list --count HEAD)" "c4 (partial clean) and c5 (clean) should both be committed"
+    assert_file_exists "${dst}/ok_mixed.txt" "clean file from mixed commit c4 must be preserved"
+    assert_file_exists "${dst}/ok2.txt" "clean file from c5 must be preserved"
+    assert_file_not_exists "${dst}/core.txt" "failed file core.txt must be skipped"
+    assert_contains "$(git -C "$dst" log --reverse --format=%s | head -n 1)" "c4: mixed bad core and good ok_mixed" "mixed commit message should be preserved"
 }
 
 function test_patch_conflict_reports_recovery_instructions() {

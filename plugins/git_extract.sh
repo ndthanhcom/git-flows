@@ -259,9 +259,54 @@ function _mbf_git_extract_seed_base() {
     fi
 }
 
+# Apply only the clean files from the current failed `git am` patch, skipping
+# individual files that fail to apply. Prints `<applied_count>|<skipped_count>`.
+# Usage: _mbf_git_extract_apply_clean_files <target_repo> <patch_file> <patch_num> <subject>
+function _mbf_git_extract_apply_clean_files() {
+    local target_repo="$1" cur_patch="$2" patch_num="$3" subject="$4"
+
+    # Reset working tree & index to clean state (without aborting the `git am` session)
+    if git -C "$target_repo" rev-parse --verify HEAD >/dev/null 2>&1; then
+        git -C "$target_repo" reset --hard -q HEAD 2>/dev/null || true
+    else
+        git -C "$target_repo" read-tree --empty 2>/dev/null || true
+    fi
+    git -C "$target_repo" clean -fdq 2>/dev/null || true
+
+    # Extract exact file paths from patch (handles spaces, binary files, and renames)
+    local -a patch_files=()
+    local entry="" old_path="" new_path="" rest=""
+    while IFS= read -r -d '' entry; do
+        rest="${entry#*$'\t'}"
+        rest="${rest#*$'\t'}"
+        if [ -z "$rest" ]; then
+            IFS= read -r -d '' old_path || true
+            IFS= read -r -d '' new_path || true
+            [ -n "$new_path" ] && patch_files+=("$new_path")
+        else
+            patch_files+=("$rest")
+        fi
+    done < <(git apply --numstat -z "$cur_patch" 2>/dev/null)
+
+    local applied=0 skipped=0 pfile=""
+    for pfile in ${patch_files[@]+"${patch_files[@]}"}; do
+        if git -C "$target_repo" apply --check --index --include="$pfile" "$cur_patch" 2>/dev/null; then
+            if git -C "$target_repo" apply --index --include="$pfile" "$cur_patch" 2>/dev/null; then
+                applied=$((applied + 1))
+                continue
+            fi
+        fi
+        MBF_LOG_STDERR=1 mbf::log::warn "Patch #${patch_num} (${subject}): skipping failed file '${pfile}'"
+        skipped=$((skipped + 1))
+    done
+
+    printf '%d|%d\n' "$applied" "$skipped"
+}
+
 # Apply a patch mailbox to `<target_repo>` via `git am --3way`.
-# When `<skip_failed>` is 1, automatically skips any patch that fails to apply
-# (`git am --skip`) and continues with the remaining patches.
+# When `<skip_failed>` is 1 (default), skips only individual files that fail to
+# apply within each patch (committing the remaining clean files via `git am --continue`,
+# or skipping the commit via `git am --skip` if no files in that patch could apply).
 # Usage: _mbf_git_extract_apply_patches <target_repo> <patch_file> <preserve_dates> <allow_empty> <skip_failed>
 function _mbf_git_extract_apply_patches() {
     local target_repo="$1" patch_file="$2" preserve_dates="$3" allow_empty="$4" skip_failed="$5"
@@ -296,26 +341,43 @@ function _mbf_git_extract_apply_patches() {
         return 1
     fi
 
-    local skipped=0 cur_next="" prev_next="" subject=""
+    local total_skipped_files=0 total_skipped_commits=0
+    local cur_next="" prev_next="" subject="" cur_patch="" counts="" applied_cnt=0 skipped_cnt=0
     while [ -d "$rebase_dir" ]; do
         cur_next="$(cat "${rebase_dir}/next" 2>/dev/null || true)"
         if [ -n "$prev_next" ] && [ "$cur_next" == "$prev_next" ]; then
-            mbf::log::error "git am --skip did not advance past patch #${cur_next}; aborting."
+            mbf::log::error "git am recovery did not advance past patch #${cur_next}; aborting."
             git -C "$target_repo" am --abort 2>/dev/null || true
             return 1
         fi
         prev_next="$cur_next"
 
         subject="$(head -n 1 "${rebase_dir}/msg-clean" 2>/dev/null || true)"
-        mbf::log::warn "Skipping failed patch #${cur_next:-?}: ${subject:-<unknown>}"
-        skipped=$((skipped + 1))
+        subject="${subject:-<unknown>}"
+        cur_patch="${rebase_dir}/patch"
 
-        if git -C "$target_repo" am --skip; then
-            break
+        applied_cnt=0
+        skipped_cnt=0
+        if [ -s "$cur_patch" ]; then
+            counts="$(_mbf_git_extract_apply_clean_files "$target_repo" "$cur_patch" "${cur_next:-?}" "$subject")"
+            IFS='|' read -r applied_cnt skipped_cnt <<< "$counts"
+            total_skipped_files=$((total_skipped_files + skipped_cnt))
+        fi
+
+        if [ "$applied_cnt" -gt 0 ]; then
+            if GIT_EDITOR=true git -C "$target_repo" am --continue; then
+                break
+            fi
+        else
+            mbf::log::warn "Skipping patch #${cur_next:-?} (${subject}): no files could be applied cleanly"
+            total_skipped_commits=$((total_skipped_commits + 1))
+            if git -C "$target_repo" am --skip; then
+                break
+            fi
         fi
     done
 
-    mbf::log::ok "Extracted commits into ${target_repo} (skipped ${skipped} failed patch(es))."
+    mbf::log::ok "Extracted commits into ${target_repo} (skipped ${total_skipped_files} failed file(s), ${total_skipped_commits} empty/unapplicable commit(s))."
     return 0
 }
 
@@ -346,7 +408,7 @@ Options:
                              touched = snapshot only pre-existing touched files at <start>^
       --only-new           Exclude files that existed before <start-commit>
       --force              Bypass default --base start and run `git am` directly
-      --stop-on-fail       Stop on the first failed patch instead of skipping it (default: skip failed patches)
+      --stop-on-fail       Stop on the first failed patch instead of skipping failed files (default: skip failed files)
       --first-parent       Follow only first-parent commits (linearize merge commits)
       --preserve-dates     Set committer date to author date
       --allow-empty        Preserve empty commits instead of dropping them

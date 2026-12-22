@@ -24,7 +24,7 @@ An [MBF (Micro Bash Framework)](https://github.com/ndthanhcom/mbf) plugin (`git_
   - `--only-new`: Automatically exclude files that existed before `<start-commit>` (extract only newly added files).
   - `-x, --exclude <path>`: Exclude specific paths (repeatable).
   - `--force`: Bypass the default `--base start` behavior and run `git am --3way` directly.
-  - **Auto-skip failed patches** *(default)*: Automatically skips any patch that fails to apply (`git am --skip`) and continues with the remaining commits; pass `--stop-on-fail` to halt on the first conflict for manual resolution.
+  - **Auto-skip failed files** *(default)*: If a commit patch fails, skips only the individual failed file(s) and commits the remaining clean files in that commit (skipping the commit only if zero files can apply); pass `--stop-on-fail` to halt on the first conflict for manual resolution.
 - **Merge commit & path filtering**: Supports `--first-parent` (linearizing merge commits along the first-parent chain) and repeatable `-p`/`--path <path>` + `-x`/`--exclude <path>` filters.
 - **Empty commit & date handling**: Cleanly drops empty commits by default (`--empty=drop`) or preserves them with `--allow-empty`, and preserves committer dates with `--preserve-dates`.
 - **Optional & fallback target identity**: Prompts interactively for optional `user.name` and `user.email` (press Enter to skip), never prompts during `--dry-run`, and prompts via `mbf::exec::prompt` if committer identity is missing (no local, global, or env identity).
@@ -65,7 +65,7 @@ mbf git_extract run     [options] <source-repo> <target-repo> <start-commit> [en
 | `--base <all\|start\|touched>` | Seed blank repo with a base snapshot before replaying mid-history commits (auto-defaults to `start` if pre-existing files are touched) |
 | `--only-new` | Auto-exclude files that existed before `<start-commit>` |
 | `--force` | Bypass default `--base start` and run `git am --3way` directly |
-| `--stop-on-fail` | Stop on the first failed patch for manual resolution (default: skip failed patches and continue) |
+| `--stop-on-fail` | Stop on the first failed patch for manual resolution (default: skip only failed files and continue) |
 | `--first-parent` | Follow only first-parent commits and linearize merge commits |
 | `--preserve-dates` | Set committer date to author date (`--committer-date-is-author-date`) |
 | `--allow-empty` | Preserve empty commits instead of dropping them (`--empty=keep`) |
@@ -149,7 +149,7 @@ mbf git_extract run --only-new ./old-repo ./new-repo d992385
 mbf git_extract run --exclude package-lock.json --exclude README.md ./old-repo ./new-repo d992385
 
 # --force:
-# Skip automatic --base start and run `git am --3way` directly (auto-skipping any failed patches).
+# Skip automatic --base start and run `git am --3way` directly (auto-skipping only failed files in each commit).
 mbf git_extract run --force ./old-repo ./new-repo d992385
 
 # --force --stop-on-fail:
@@ -206,7 +206,7 @@ mbf::git_extract::run \
 
 ### 7. Resolving Patch Conflicts (When Using `--stop-on-fail`)
 
-By default, failed patches are logged and skipped so extraction finishes cleanly. If you pass `--stop-on-fail` and `git am --3way` stops on a conflict, `git_extract` leaves the target repo in an active `am` session and prints the exact recovery commands:
+By default, only the individual files that fail to apply within a commit are skipped while the rest of that commit's clean files are still committed. If you pass `--stop-on-fail` and `git am --3way` stops on a conflict, `git_extract` leaves the target repo in an active `am` session and prints the exact recovery commands:
 
 ```bash
 # After fixing conflicts in ./new-repo:
