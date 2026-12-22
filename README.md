@@ -23,7 +23,7 @@ An [MBF (Micro Bash Framework)](https://github.com/ndthanhcom/mbf) plugin (`git_
   - `--base touched`: Snapshot only the pre-existing files touched by your range at `<start-commit>^` as commit #1, then replay `<start-commit>..end`.
   - `--only-new`: Automatically exclude files that existed before `<start-commit>` (extract only newly added files).
   - `-x, --exclude <path>`: Exclude specific paths (repeatable).
-  - `--force`: Bypass the default `--base start` behavior and run `git am --3way` directly.
+  - `--base none` *(alias: `--force`)*: Bypass the default `--base start` behavior and run `git am --3way` directly.
   - **Auto-skip failed files** *(default)*: If a commit patch fails, skips only the individual failed file(s) and commits the remaining clean files in that commit (skipping the commit only if zero files can apply); pass `--stop-on-fail` to halt on the first conflict for manual resolution.
 - **Merge commit & path filtering**: Supports `--first-parent` (linearizing merge commits along the first-parent chain) and repeatable `-p`/`--path <path>` + `-x`/`--exclude <path>` filters.
 - **Empty commit & date handling**: Cleanly drops empty commits by default (`--empty=drop`) or preserves them with `--allow-empty`, and preserves committer dates with `--preserve-dates`.
@@ -62,9 +62,9 @@ mbf git_extract run     [options] <source-repo> <target-repo> <start-commit> [en
 | `-e, --end <rev>` | Last commit to extract, inclusive (or positional arg 4; default: `HEAD`) |
 | `-p, --path <path>` | Include only matching path(s) (repeatable) |
 | `-x, --exclude <path>` | Exclude matching path(s) (repeatable) |
-| `--base <all\|start\|touched>` | Seed blank repo with a base snapshot before replaying mid-history commits (auto-defaults to `start` if pre-existing files are touched) |
+| `--base <start\|all\|touched\|none>` | Seed blank repo with a base snapshot before replaying mid-history commits (auto-defaults to `start` if pre-existing files are touched; `none` disables it) |
 | `--only-new` | Auto-exclude files that existed before `<start-commit>` |
-| `--force` | Bypass default `--base start` and run `git am --3way` directly |
+| `--force` | Alias for `--base none` |
 | `--stop-on-fail` | Stop on the first failed patch for manual resolution (default: skip only failed files and continue) |
 | `--first-parent` | Follow only first-parent commits and linearize merge commits |
 | `--preserve-dates` | Set committer date to author date (`--committer-date-is-author-date`) |
@@ -216,6 +216,18 @@ git -C ./new-repo am --continue
 # Or abort and restore the target repo:
 git -C ./new-repo am --abort
 ```
+
+---
+
+## Verifying Extracted Changes
+
+After extraction completes, compare the old and new repositories (excluding `.git`) to confirm all expected files and changes were extracted properly:
+
+```bash
+diff -wrql -x .git ./old-repo ./new-repo
+```
+
+> **Note:** Because failed files within a patch are skipped by default so extraction can finish without interruption, some files or changes may be missing or out of sync in the new repository if warnings were logged during `git am`. Always review any `skipping failed file` warnings and double-check the `diff -wrql -x .git` output (and run `--stop-on-fail` if you prefer to resolve conflicts manually).
 
 ---
 

@@ -423,6 +423,10 @@ function test_missing_committer_identity_prompts_and_fails_cleanly_in_noninterac
     )" || rc=$?
     assert_eq "1" "$rc" "should fail cleanly when committer identity is missing in non-interactive mode"
     assert_contains "$out" "Missing Git user.name" "should report missing user.name"
+    if [ -d "$dst" ]; then
+        printf '    [FAIL] missing committer identity must not leave orphaned target repo %s\n' "$dst" >&2
+        exit 1
+    fi
 
     # Stub mbf::exec::prompt to simulate interactive user entering name and email when committer identity is missing
     local dst_prompted="${work}/dst-prompted"
@@ -501,6 +505,36 @@ function test_binary_file_and_off_branch_warning() {
     assert_contains "$out" "not on the current branch HEAD" "should warn when end commit is off the current branch"
     assert_file_exists "${dst}/blob.bin" "binary file should be extracted intact"
     cmp -s "${src}/blob.bin" "${dst}/blob.bin" || true
+}
+
+function test_ci_log_mode_and_filename_with_spaces_in_per_file_skip() {
+    # shellcheck disable=SC1091
+    source "${MBF_HOME}/framework.sh"
+    mbf::use git_extract
+
+    local work src dst
+    mbf::exec::tmpdir work
+    src="${work}/src"
+    dst="${work}/dst-ci"
+    _make_sample_repo "$src"
+
+    # Create off-branch commit modifying pre-existing core.txt + adding a file with spaces
+    git -C "$src" checkout -q -b feature/ci-test
+    printf 'core ci\n' >> "${src}/core.txt"
+    printf 'hello spaces\n' > "${src}/my file.txt"
+    git -C "$src" add core.txt "my file.txt"
+    git -C "$src" commit -q -m "feat: mixed commit with spaces"
+    local feat_sha
+    feat_sha="$(git -C "$src" rev-parse HEAD)"
+    git -C "$src" checkout -q master
+
+    # Run under MBF_LOG_CI=1 (where mbf::log::warn writes ::warning:: to stdout) with --base none
+    MBF_LOG_CI=1 mbf::git_extract::run --base none --name "T" --email "t@e.com" --no-prompt \
+        "$src" "$dst" "$feat_sha" "$feat_sha" >/dev/null 2>&1
+
+    assert_eq "1" "$(git -C "$dst" rev-list --count HEAD)" "commit should succeed cleanly under MBF_LOG_CI=1"
+    assert_file_exists "${dst}/my file.txt" "file with spaces should be preserved"
+    assert_file_not_exists "${dst}/core.txt" "failed file core.txt should be skipped"
 }
 
 function test_skip_failed_files_keeps_clean_files_in_mixed_commit() {
@@ -644,6 +678,7 @@ function test_cli_helper_and_completion() {
     assert_contains "$base_opts" "all" "base completion should include all"
     assert_contains "$base_opts" "start" "base completion should include start"
     assert_contains "$base_opts" "touched" "base completion should include touched"
+    assert_contains "$base_opts" "none" "base completion should include none"
 }
 
 function test_plugin_install_and_export() {

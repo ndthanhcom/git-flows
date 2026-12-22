@@ -66,12 +66,14 @@ function _mbf_git_extract_current_branch() {
     printf '%s\n' "${branch:-HEAD}"
 }
 
-# Combine include paths and exclude patterns into Git pathspecs (one per line).
-# Usage: _mbf_git_extract_build_pathspecs <num_paths> [paths...] [excludes...]
+# Populate `<out_array>` with Git pathspecs from include paths and exclude patterns.
+# Usage: _mbf_git_extract_build_pathspecs <out_array> <num_paths> [paths...] [excludes...]
 function _mbf_git_extract_build_pathspecs() {
-    local num_paths="${1:-0}"
-    shift 1 2>/dev/null || true
+    local -n _ge_out="$1"
+    local num_paths="${2:-0}"
+    shift 2 2>/dev/null || true
 
+    _ge_out=()
     local i=0
     local -a inc=() exc=()
     while [ $# -gt 0 ]; do
@@ -84,22 +86,19 @@ function _mbf_git_extract_build_pathspecs() {
         shift
     done
 
-    # If only exclusions are given, anchor with `.` so Git matches all other files.
+    # Anchor with `.` when only exclusions are provided so Git matches all other files.
     if [ "${#inc[@]}" -eq 0 ] && [ "${#exc[@]}" -gt 0 ]; then
         inc+=(".")
     fi
-
-    local item
-    for item in ${inc[@]+"${inc[@]}"} ${exc[@]+"${exc[@]}"}; do
-        printf '%s\n' "$item"
-    done
+    _ge_out=(${inc[@]+"${inc[@]}"} ${exc[@]+"${exc[@]}"})
 }
 
 # Resolve and validate `<start_ref>`..`<end_ref>` in `<source_repo>`.
-# Outputs: `<start_sha>|<end_sha>|<range_mode>|<range_expr>|<commit_count>|<merge_count>`
+# Stores `<start_sha>|<end_sha>|<range_mode>|<range_expr>|<commit_count>|<merge_count>`
+# into `<out_var>` (avoids subshell stdout capture so `MBF_LOG_CI=1` warnings stay safe).
 function _mbf_git_extract_resolve_range() {
-    local source_repo="$1" start_ref="$2" end_ref="$3" first_parent="${4:-0}"
-    shift 4 2>/dev/null || true
+    local out_var="$1" source_repo="$2" start_ref="$3" end_ref="$4" first_parent="${5:-0}"
+    shift 5 2>/dev/null || true
     local -a pathspecs=("$@")
 
     local start_sha="" end_sha="" head_sha=""
@@ -137,15 +136,17 @@ function _mbf_git_extract_resolve_range() {
     commit_count="$(git -C "$source_repo" rev-list --count "${rev_args[@]}" 2>/dev/null || echo 0)"
     merge_count="$(git -C "$source_repo" rev-list --merges --count "${rev_args[@]}" 2>/dev/null || echo 0)"
 
-    printf '%s|%s|%s|%s|%s|%s\n' "$start_sha" "$end_sha" "$range_mode" "$range_expr" "$commit_count" "$merge_count"
+    printf -v "$out_var" '%s|%s|%s|%s|%s|%s' "$start_sha" "$end_sha" "$range_mode" "$range_expr" "$commit_count" "$merge_count"
 }
 
-# List unique files touched in `<range_expr>` that already existed at `<start_sha>^`.
+# Populate `<out_array>` with unique files touched in `<range_expr>` that existed at `<start_sha>^`.
 function _mbf_git_extract_preexisting_files() {
-    local source_repo="$1" start_sha="$2" range_expr="$3" first_parent="${4:-0}"
-    shift 4 2>/dev/null || true
+    local -n _ge_pre="$1"
+    local source_repo="$2" start_sha="$3" range_expr="$4" first_parent="${5:-0}"
+    shift 5 2>/dev/null || true
     local -a pathspecs=("$@")
 
+    _ge_pre=()
     local -a log_args=(--name-only --format=)
     [ "$first_parent" -eq 1 ] && log_args+=(-m --first-parent)
     log_args+=("$range_expr")
@@ -158,9 +159,54 @@ function _mbf_git_extract_preexisting_files() {
         [ -n "${seen[$file]:-}" ] && continue
         seen["$file"]=1
         if git -C "$source_repo" cat-file -e "${start_sha}^:${file}" 2>/dev/null; then
-            printf '%s\n' "$file"
+            _ge_pre+=("$file")
         fi
     done < <(git -C "$source_repo" log "${log_args[@]}" 2>/dev/null)
+}
+
+# Validate target path before mutating disk and resolve effective committer identity.
+# Prompts via `mbf::exec::prompt` if no local/global/env identity exists, preventing
+# orphaned empty target directories when non-interactive identity is missing.
+# Usage: _mbf_git_extract_prepare_identity <target_repo> <name_var> <email_var>
+function _mbf_git_extract_prepare_identity() {
+    local target_repo="$1"
+    local -n _ge_name="$2"
+    local -n _ge_email="$3"
+
+    local field="" env_val="" cur_val="" repo_val=""
+    for field in name email; do
+        if [ "$field" == "name" ]; then
+            cur_val="$_ge_name"
+            env_val="${GIT_COMMITTER_NAME:-}"
+        else
+            cur_val="$_ge_email"
+            env_val="${GIT_COMMITTER_EMAIL:-}"
+        fi
+
+        if [ -n "$cur_val" ] || [ -n "$env_val" ]; then
+            continue
+        fi
+
+        # Check existing target repo config (if already a git repo) or global git config
+        repo_val=""
+        if [ -d "$target_repo" ] && git -C "$target_repo" rev-parse --git-dir >/dev/null 2>&1; then
+            repo_val="$(git -C "$target_repo" config "user.${field}" 2>/dev/null || true)"
+        else
+            repo_val="$(git config "user.${field}" 2>/dev/null || true)"
+        fi
+        [ -n "$repo_val" ] && continue
+
+        mbf::log::warn "Git committer user.${field} is not configured (required by Git)."
+        if ! mbf::exec::prompt cur_val "Enter Git user.${field} for target repo" || [ -z "$cur_val" ]; then
+            mbf::log::error "Missing Git user.${field}. Pass --${field} <value> or configure git user.${field}."
+            return 1
+        fi
+        if [ "$field" == "name" ]; then
+            _ge_name="$cur_val"
+        else
+            _ge_email="$cur_val"
+        fi
+    done
 }
 
 # Initialize (if needed) and validate a target Git repository on `master`.
@@ -196,31 +242,6 @@ function _mbf_git_extract_init_target() {
     return 0
 }
 
-# Ensure a valid Git committer identity exists before creating commits or running `git am`.
-function _mbf_git_extract_ensure_committer() {
-    local target_repo="$1"
-    local eff_name="${GIT_COMMITTER_NAME:-$(git -C "$target_repo" config user.name 2>/dev/null || true)}"
-    local eff_email="${GIT_COMMITTER_EMAIL:-$(git -C "$target_repo" config user.email 2>/dev/null || true)}"
-
-    if [ -z "$eff_name" ]; then
-        mbf::log::warn "Git committer user.name is not configured (required by Git)."
-        if ! mbf::exec::prompt eff_name "Enter Git user.name for target repo" || [ -z "$eff_name" ]; then
-            mbf::log::error "Missing Git user.name. Pass --name <name> or configure git user.name."
-            return 1
-        fi
-        mbf::exec::run git -C "$target_repo" config user.name "$eff_name" || return 1
-    fi
-
-    if [ -z "$eff_email" ]; then
-        mbf::log::warn "Git committer user.email is not configured (required by Git)."
-        if ! mbf::exec::prompt eff_email "Enter Git user.email for target repo" || [ -z "$eff_email" ]; then
-            mbf::log::error "Missing Git user.email. Pass --email <email> or configure git user.email."
-            return 1
-        fi
-        mbf::exec::run git -C "$target_repo" config user.email "$eff_email" || return 1
-    fi
-}
-
 # Seed an initial base commit in `<target_repo>` from `<snap_rev>` in `<source_repo>`.
 # Usage: _mbf_git_extract_seed_base <source_repo> <target_repo> <snap_rev> <commit_msg> <preserve_dates> [pathspecs...]
 function _mbf_git_extract_seed_base() {
@@ -248,24 +269,47 @@ function _mbf_git_extract_seed_base() {
     author_email="$(git -C "$source_repo" show -s --format='%ae' "$snap_rev")"
     author_date="$(git -C "$source_repo" show -s --format='%aI' "$snap_rev")"
 
-    if [ "$preserve_dates" -eq 1 ]; then
-        GIT_AUTHOR_NAME="$author_name" GIT_AUTHOR_EMAIL="$author_email" \
-        GIT_AUTHOR_DATE="$author_date" GIT_COMMITTER_DATE="$author_date" \
-            git -C "$target_repo" commit -q -m "$commit_msg"
+    local -a commit_env=(
+        "GIT_AUTHOR_NAME=${author_name}"
+        "GIT_AUTHOR_EMAIL=${author_email}"
+        "GIT_AUTHOR_DATE=${author_date}"
+    )
+    [ "$preserve_dates" -eq 1 ] && commit_env+=("GIT_COMMITTER_DATE=${author_date}")
+    env "${commit_env[@]}" git -C "$target_repo" commit -q -m "$commit_msg"
+}
+
+# Export commits from `<source_repo>` into `<patch_file>`.
+# Usage: _mbf_git_extract_export_patches <source_repo> <patch_file> <replay_mode> <replay_expr> <end_sha> <first_parent> [pathspecs...]
+function _mbf_git_extract_export_patches() {
+    local source_repo="$1" patch_file="$2" replay_mode="$3" replay_expr="$4" end_sha="$5" first_parent="$6"
+    shift 6 2>/dev/null || true
+    local -a pathspecs=("$@")
+
+    local -a fp_args=()
+    if [ "$first_parent" -eq 1 ]; then
+        fp_args=(log --reverse --first-parent -m --root --pretty=email --patch --binary --full-index --stat)
+        [ "$replay_mode" == "range" ] && fp_args+=("$replay_expr") || fp_args+=("$end_sha")
     else
-        GIT_AUTHOR_NAME="$author_name" GIT_AUTHOR_EMAIL="$author_email" \
-        GIT_AUTHOR_DATE="$author_date" \
-            git -C "$target_repo" commit -q -m "$commit_msg"
+        fp_args=(format-patch --binary --stdout)
+        [ "$replay_mode" == "range" ] && fp_args+=("$replay_expr") || fp_args+=(--root "$end_sha")
+    fi
+    [ "${#pathspecs[@]}" -gt 0 ] && fp_args+=(-- "${pathspecs[@]}")
+
+    local rc=0
+    git -C "$source_repo" "${fp_args[@]}" > "$patch_file" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        mbf::log::error "Failed to generate patches from ${source_repo} (exit ${rc})"
+        return 1
     fi
 }
 
 # Apply only the clean files from the current failed `git am` patch, skipping
-# individual files that fail to apply. Prints `<applied_count>|<skipped_count>`.
-# Usage: _mbf_git_extract_apply_clean_files <target_repo> <patch_file> <patch_num> <subject>
+# individual files that fail to apply. Stores `<applied>|<skipped>` into `<out_var>`.
+# Usage: _mbf_git_extract_apply_clean_files <out_var> <target_repo> <cur_patch> <patch_num> <subject>
 function _mbf_git_extract_apply_clean_files() {
-    local target_repo="$1" cur_patch="$2" patch_num="$3" subject="$4"
+    local out_var="$1" target_repo="$2" cur_patch="$3" patch_num="$4" subject="$5"
 
-    # Reset working tree & index to clean state (without aborting the `git am` session)
+    # Reset working tree & index without aborting the active `git am` session
     if git -C "$target_repo" rev-parse --verify HEAD >/dev/null 2>&1; then
         git -C "$target_repo" reset --hard -q HEAD 2>/dev/null || true
     else
@@ -296,18 +340,15 @@ function _mbf_git_extract_apply_clean_files() {
                 continue
             fi
         fi
-        MBF_LOG_STDERR=1 mbf::log::warn "Patch #${patch_num} (${subject}): skipping failed file '${pfile}'"
+        mbf::log::warn "Patch #${patch_num} (${subject}): skipping failed file '${pfile}'"
         skipped=$((skipped + 1))
     done
 
-    printf '%d|%d\n' "$applied" "$skipped"
+    printf -v "$out_var" '%d|%d' "$applied" "$skipped"
 }
 
 # Apply a patch mailbox to `<target_repo>` via `git am --3way`.
-# When `<skip_failed>` is 1 (default), skips only individual files that fail to
-# apply within each patch (committing the remaining clean files via `git am --continue`,
-# or skipping the commit via `git am --skip` if no files in that patch could apply).
-# Usage: _mbf_git_extract_apply_patches <target_repo> <patch_file> <preserve_dates> <allow_empty> <skip_failed>
+# When `<skip_failed>` is 1 (default), skips only individual failing files per patch.
 function _mbf_git_extract_apply_patches() {
     local target_repo="$1" patch_file="$2" preserve_dates="$3" allow_empty="$4" skip_failed="$5"
 
@@ -359,26 +400,21 @@ function _mbf_git_extract_apply_patches() {
         applied_cnt=0
         skipped_cnt=0
         if [ -s "$cur_patch" ]; then
-            counts="$(_mbf_git_extract_apply_clean_files "$target_repo" "$cur_patch" "${cur_next:-?}" "$subject")"
+            _mbf_git_extract_apply_clean_files counts "$target_repo" "$cur_patch" "${cur_next:-?}" "$subject"
             IFS='|' read -r applied_cnt skipped_cnt <<< "$counts"
             total_skipped_files=$((total_skipped_files + skipped_cnt))
         fi
 
         if [ "$applied_cnt" -gt 0 ]; then
-            if GIT_EDITOR=true git -C "$target_repo" am --continue; then
-                break
-            fi
+            GIT_EDITOR=true git -C "$target_repo" am --continue && break
         else
             mbf::log::warn "Skipping patch #${cur_next:-?} (${subject}): no files could be applied cleanly"
             total_skipped_commits=$((total_skipped_commits + 1))
-            if git -C "$target_repo" am --skip; then
-                break
-            fi
+            git -C "$target_repo" am --skip && break
         fi
     done
 
     mbf::log::ok "Extracted commits into ${target_repo} (skipped ${total_skipped_files} failed file(s), ${total_skipped_commits} empty/unapplicable commit(s))."
-    return 0
 }
 
 # Print usage instructions for `mbf::git_extract::run`.
@@ -406,8 +442,9 @@ Options:
                              start   = (default if pre-existing files touched) snapshot tree at <start>, replay <start>..end
                              all     = snapshot full tree at <start>^, replay <start>..end
                              touched = snapshot only pre-existing touched files at <start>^
+                             none    = disable automatic base snapshot and run `git am` directly (alias: --force)
       --only-new           Exclude files that existed before <start-commit>
-      --force              Bypass default --base start and run `git am` directly
+      --force              Alias for `--base none`
       --stop-on-fail       Stop on the first failed patch instead of skipping failed files (default: skip failed files)
       --first-parent       Follow only first-parent commits (linearize merge commits)
       --preserve-dates     Set committer date to author date
@@ -431,26 +468,22 @@ function mbf::git_extract::preview() {
     local -a paths=() excludes=() positional=()
 
     while [ $# -gt 0 ]; do
+        [[ "$1" == --*=* ]] && set -- "${1%%=*}" "${1#*=}" "${@:2}"
         case "$1" in
             -h|--help)
                 printf 'Usage: mbf git_extract preview [--first-parent] [-p|--path <path>]... [-x|--exclude <path>]... <source-repo> <start-commit> [end-commit=HEAD]\n'
                 return 0
                 ;;
-            -p|--path)    [ $# -ge 2 ] || { mbf::log::error "Option '$1' requires a path"; return 1; }; paths+=("$2"); shift 2 ;;
-            --path=*)     paths+=("${1#*=}"); shift 1 ;;
-            -x|--exclude) [ $# -ge 2 ] || { mbf::log::error "Option '$1' requires a path"; return 1; }; excludes+=("$2"); shift 2 ;;
-            --exclude=*)  excludes+=("${1#*=}"); shift 1 ;;
+            -p|--path)      [ $# -ge 2 ] || { mbf::log::error "Option '$1' requires a path"; return 1; }; paths+=("$2"); shift 2 ;;
+            -x|--exclude)   [ $# -ge 2 ] || { mbf::log::error "Option '$1' requires a path"; return 1; }; excludes+=("$2"); shift 2 ;;
             --first-parent) first_parent=1; shift 1 ;;
-            --)           shift; positional+=("$@"); break ;;
-            -*)           mbf::log::error "Unknown option for preview: $1"; return 1 ;;
-            *)            positional+=("$1"); shift 1 ;;
+            --)             shift; positional+=("$@"); break ;;
+            -*)             mbf::log::error "Unknown option for preview: $1"; return 1 ;;
+            *)              positional+=("$1"); shift 1 ;;
         esac
     done
 
-    local source_repo="${positional[0]:-.}"
-    local start_commit="${positional[1]:-}"
-    local end_commit="${positional[2]:-HEAD}"
-
+    local source_repo="${positional[0]:-.}" start_commit="${positional[1]:-}" end_commit="${positional[2]:-HEAD}"
     if [ -z "$start_commit" ]; then
         mbf::log::error "Usage: mbf git_extract preview [--first-parent] [-p|--path <path>]... [-x|--exclude <path>]... <source-repo> <start-commit> [end-commit=HEAD]"
         return 1
@@ -460,14 +493,11 @@ function mbf::git_extract::preview() {
     source_repo="$(_mbf_git_extract_abspath "$source_repo")" || return 1
 
     local -a pathspecs=()
-    local spec=""
-    while IFS= read -r spec; do
-        [ -n "$spec" ] && pathspecs+=("$spec")
-    done < <(_mbf_git_extract_build_pathspecs "${#paths[@]}" ${paths[@]+"${paths[@]}"} ${excludes[@]+"${excludes[@]}"})
+    _mbf_git_extract_build_pathspecs pathspecs "${#paths[@]}" ${paths[@]+"${paths[@]}"} ${excludes[@]+"${excludes[@]}"}
 
-    local branch range_info start_sha end_sha range_mode range_expr commit_count merge_count
+    local branch range_info="" start_sha end_sha range_mode range_expr commit_count merge_count
     branch="$(_mbf_git_extract_current_branch "$source_repo")"
-    range_info="$(_mbf_git_extract_resolve_range "$source_repo" "$start_commit" "$end_commit" "$first_parent" ${pathspecs[@]+"${pathspecs[@]}"})" || return 1
+    _mbf_git_extract_resolve_range range_info "$source_repo" "$start_commit" "$end_commit" "$first_parent" ${pathspecs[@]+"${pathspecs[@]}"} || return 1
     IFS='|' read -r start_sha end_sha range_mode range_expr commit_count merge_count <<< "$range_info"
 
     mbf::log::info "Source: ${source_repo} (branch: ${branch})"
@@ -492,41 +522,33 @@ function mbf::git_extract::run() {
     local source_repo="" target_repo="" start_commit="" end_commit=""
     local user_name="${MBF_GIT_EXTRACT_USER_NAME:-}"
     local user_email="${MBF_GIT_EXTRACT_USER_EMAIL:-}"
-    local base_mode="" only_new=0 force=0 skip_failed=1
+    local base_mode="" only_new=0 skip_failed=1
     local first_parent=0 preserve_dates=0 allow_empty=0 no_prompt=0
-    local local_dryrun="${MBF_DRYRUN:-0}"
+    local MBF_DRYRUN="${MBF_DRYRUN:-0}"
     local -a paths=() excludes=() positional=()
 
     # 1. Parse flags & positional arguments
     while [ $# -gt 0 ]; do
+        [[ "$1" == --*=* ]] && set -- "${1%%=*}" "${1#*=}" "${@:2}"
         case "$1" in
             -h|--help)        _mbf_git_extract_usage; return 0 ;;
             -s|--source)      [ $# -ge 2 ] || { mbf::log::error "Option '$1' requires a value"; return 1; }; source_repo="$2"; shift 2 ;;
-            --source=*)       source_repo="${1#*=}"; shift 1 ;;
             -t|--target)      [ $# -ge 2 ] || { mbf::log::error "Option '$1' requires a value"; return 1; }; target_repo="$2"; shift 2 ;;
-            --target=*)       target_repo="${1#*=}"; shift 1 ;;
             -f|--start)       [ $# -ge 2 ] || { mbf::log::error "Option '$1' requires a value"; return 1; }; start_commit="$2"; shift 2 ;;
-            --start=*)        start_commit="${1#*=}"; shift 1 ;;
             -e|--end)         [ $# -ge 2 ] || { mbf::log::error "Option '$1' requires a value"; return 1; }; end_commit="$2"; shift 2 ;;
-            --end=*)          end_commit="${1#*=}"; shift 1 ;;
             -p|--path)        [ $# -ge 2 ] || { mbf::log::error "Option '$1' requires a value"; return 1; }; paths+=("$2"); shift 2 ;;
-            --path=*)         paths+=("${1#*=}"); shift 1 ;;
             -x|--exclude)     [ $# -ge 2 ] || { mbf::log::error "Option '$1' requires a value"; return 1; }; excludes+=("$2"); shift 2 ;;
-            --exclude=*)      excludes+=("${1#*=}"); shift 1 ;;
-            --base)           [ $# -ge 2 ] || { mbf::log::error "Option '--base' requires all|start|touched"; return 1; }; base_mode="$2"; shift 2 ;;
-            --base=*)         base_mode="${1#*=}"; shift 1 ;;
+            --base)           [ $# -ge 2 ] || { mbf::log::error "Option '--base' requires start|all|touched|none"; return 1; }; base_mode="$2"; shift 2 ;;
+            --force)          base_mode="none"; shift 1 ;;
             --only-new)       only_new=1; shift 1 ;;
-            --force)          force=1; shift 1 ;;
             --stop-on-fail)   skip_failed=0; shift 1 ;;
             --first-parent)   first_parent=1; shift 1 ;;
             --preserve-dates) preserve_dates=1; shift 1 ;;
             --allow-empty)    allow_empty=1; shift 1 ;;
             --name)           [ $# -ge 2 ] || { mbf::log::error "Option '--name' requires a value"; return 1; }; user_name="$2"; shift 2 ;;
-            --name=*)         user_name="${1#*=}"; shift 1 ;;
             --email)          [ $# -ge 2 ] || { mbf::log::error "Option '--email' requires a value"; return 1; }; user_email="$2"; shift 2 ;;
-            --email=*)        user_email="${1#*=}"; shift 1 ;;
             --no-prompt)      no_prompt=1; shift 1 ;;
-            -n|--dry-run)     local_dryrun=1; shift 1 ;;
+            -n|--dry-run)     MBF_DRYRUN=1; shift 1 ;;
             --)               shift; positional+=("$@"); break ;;
             -*)               mbf::log::error "Unknown option: $1"; _mbf_git_extract_usage >&2; return 1 ;;
             *)                positional+=("$1"); shift 1 ;;
@@ -540,11 +562,11 @@ function mbf::git_extract::run() {
     [ -z "$end_commit" ]   && [ "$i" -lt "${#positional[@]}" ] && { end_commit="${positional[$i]}";   i=$((i + 1)); }
     [ -n "$end_commit" ] || end_commit="HEAD"
 
-    if [ -n "$base_mode" ] && [[ ! "$base_mode" =~ ^(all|start|touched)$ ]]; then
-        mbf::log::error "Invalid --base mode '${base_mode}' (expected: all, start, or touched)"
+    if [ -n "$base_mode" ] && [[ ! "$base_mode" =~ ^(start|all|touched|none)$ ]]; then
+        mbf::log::error "Invalid --base mode '${base_mode}' (expected: start, all, touched, or none)"
         return 1
     fi
-    if [ -n "$base_mode" ] && [ "$only_new" -eq 1 ]; then
+    if [ -n "$base_mode" ] && [ "$base_mode" != "none" ] && [ "$only_new" -eq 1 ]; then
         mbf::log::error "Options --base and --only-new cannot be combined"
         return 1
     fi
@@ -564,14 +586,11 @@ function mbf::git_extract::run() {
     fi
 
     local -a pathspecs=()
-    local spec=""
-    while IFS= read -r spec; do
-        [ -n "$spec" ] && pathspecs+=("$spec")
-    done < <(_mbf_git_extract_build_pathspecs "${#paths[@]}" ${paths[@]+"${paths[@]}"} ${excludes[@]+"${excludes[@]}"})
+    _mbf_git_extract_build_pathspecs pathspecs "${#paths[@]}" ${paths[@]+"${paths[@]}"} ${excludes[@]+"${excludes[@]}"}
 
-    local branch range_info start_sha end_sha range_mode range_expr commit_count merge_count
+    local branch range_info="" start_sha end_sha range_mode range_expr commit_count merge_count
     branch="$(_mbf_git_extract_current_branch "$source_repo")"
-    range_info="$(_mbf_git_extract_resolve_range "$source_repo" "$start_commit" "$end_commit" "$first_parent" ${pathspecs[@]+"${pathspecs[@]}"})" || return 1
+    _mbf_git_extract_resolve_range range_info "$source_repo" "$start_commit" "$end_commit" "$first_parent" ${pathspecs[@]+"${pathspecs[@]}"} || return 1
     IFS='|' read -r start_sha end_sha range_mode range_expr commit_count merge_count <<< "$range_info"
 
     if [ "$first_parent" -eq 0 ] && [ "$merge_count" -gt 0 ]; then
@@ -590,53 +609,37 @@ function mbf::git_extract::run() {
 
     local -a pre_existing=()
     if [ "$target_is_blank" -eq 1 ] && [ "$range_mode" == "range" ]; then
-        local pre_file=""
-        while IFS= read -r pre_file; do
-            [ -n "$pre_file" ] && pre_existing+=("$pre_file")
-        done < <(_mbf_git_extract_preexisting_files "$source_repo" "$start_sha" "$range_expr" "$first_parent" ${pathspecs[@]+"${pathspecs[@]}"})
+        _mbf_git_extract_preexisting_files pre_existing "$source_repo" "$start_sha" "$range_expr" "$first_parent" ${pathspecs[@]+"${pathspecs[@]}"}
     fi
 
     if [ "$only_new" -eq 1 ] && [ "${#pre_existing[@]}" -gt 0 ]; then
         mbf::log::info "Excluding ${#pre_existing[@]} pre-existing file(s) (--only-new)."
         excludes+=("${pre_existing[@]}")
-        pathspecs=()
-        while IFS= read -r spec; do
-            [ -n "$spec" ] && pathspecs+=("$spec")
-        done < <(_mbf_git_extract_build_pathspecs "${#paths[@]}" ${paths[@]+"${paths[@]}"} ${excludes[@]+"${excludes[@]}"})
-    elif [ "$target_is_blank" -eq 1 ] && [ "$range_mode" == "range" ] && [ -z "$base_mode" ] && [ "$force" -eq 0 ] && [ "${#pre_existing[@]}" -gt 0 ]; then
-        mbf::log::info "Mid-history extraction onto a blank repo touches ${#pre_existing[@]} file(s) from before ${start_sha:0:7}; defaulting to --base start (override with --base all|touched, --only-new, --exclude, or --force)."
+        _mbf_git_extract_build_pathspecs pathspecs "${#paths[@]}" ${paths[@]+"${paths[@]}"} ${excludes[@]+"${excludes[@]}"}
+    elif [ "$target_is_blank" -eq 1 ] && [ "$range_mode" == "range" ] && [ -z "$base_mode" ] && [ "${#pre_existing[@]}" -gt 0 ]; then
+        mbf::log::info "Mid-history extraction onto a blank repo touches ${#pre_existing[@]} file(s) from before ${start_sha:0:7}; defaulting to --base start (override with --base all|touched|none or --only-new)."
         base_mode="start"
     fi
 
-    # 4. Optional identity prompts (skipped during --dry-run or --no-prompt)
-    if [ "$local_dryrun" -eq 0 ] && [ "$no_prompt" -eq 0 ]; then
-        [ -z "$user_name" ]  && { mbf::exec::prompt user_name  "Git user.name for target repo (optional, press Enter to skip)" "" || true; }
-        [ -z "$user_email" ] && { mbf::exec::prompt user_email "Git user.email for target repo (optional, press Enter to skip)" "" || true; }
+    # 4. Dry-run exit or resolve optional/required committer identity BEFORE mutating disk
+    mbf::log::debug_plugin "git_extract: src='${source_repo}' branch='${branch}' dst='${target_repo}' range='${range_expr}' base='${base_mode:-none}' only_new=${only_new}"
+
+    if [ "$MBF_DRYRUN" -eq 0 ]; then
+        if [ "$no_prompt" -eq 0 ]; then
+            [ -z "$user_name" ]  && { mbf::exec::prompt user_name  "Git user.name for target repo (optional, press Enter to skip)" "" || true; }
+            [ -z "$user_email" ] && { mbf::exec::prompt user_email "Git user.email for target repo (optional, press Enter to skip)" "" || true; }
+        fi
+        _mbf_git_extract_prepare_identity "$target_repo" user_name user_email || return 1
     fi
 
-    local prev_dryrun="${MBF_DRYRUN:-0}"
-    MBF_DRYRUN="$local_dryrun"
-
-    mbf::log::debug_plugin "git_extract: src='${source_repo}' branch='${branch}' dst='${target_repo}' range='${range_expr}' base='${base_mode:-none}' only_new=${only_new} force=${force}"
-
-    if ! _mbf_git_extract_init_target "$target_repo" "$user_name" "$user_email"; then
-        MBF_DRYRUN="$prev_dryrun"
-        return 1
-    fi
-
+    _mbf_git_extract_init_target "$target_repo" "$user_name" "$user_email" || return 1
     if mbf::is_dryrun "Would extract ${commit_count} commit(s) from ${source_repo} (${branch}: ${range_expr}${base_mode:+, base=${base_mode}}) into ${target_repo} (master)"; then
-        MBF_DRYRUN="$prev_dryrun"
         return 0
     fi
 
-    if ! _mbf_git_extract_ensure_committer "$target_repo"; then
-        MBF_DRYRUN="$prev_dryrun"
-        return 1
-    fi
-
-    # 5. Seed base snapshot commit when --base is requested on a blank target repo
+    # 5. Seed base snapshot commit when --base is active on a blank target repo
     local replay_expr="$range_expr" replay_mode="$range_mode"
-    if [ -n "$base_mode" ] && [ "$target_is_blank" -eq 1 ]; then
+    if [ "$target_is_blank" -eq 1 ] && [ -n "$base_mode" ] && [ "$base_mode" != "none" ]; then
         local snap_rev="" snap_msg=""
         local -a snap_specs=()
         case "$base_mode" in
@@ -666,13 +669,9 @@ function mbf::git_extract::run() {
         esac
 
         if [ -n "$snap_rev" ]; then
-            if ! _mbf_git_extract_seed_base "$source_repo" "$target_repo" "$snap_rev" "$snap_msg" "$preserve_dates" ${snap_specs[@]+"${snap_specs[@]}"}; then
-                MBF_DRYRUN="$prev_dryrun"
-                return 1
-            fi
+            _mbf_git_extract_seed_base "$source_repo" "$target_repo" "$snap_rev" "$snap_msg" "$preserve_dates" ${snap_specs[@]+"${snap_specs[@]}"} || return 1
             if [ "$base_mode" == "start" ] && [ "$start_sha" == "$end_sha" ]; then
                 mbf::log::ok "Extracted base snapshot commit ${start_sha:0:7} cleanly into ${target_repo}."
-                MBF_DRYRUN="$prev_dryrun"
                 return 0
             fi
         fi
@@ -680,41 +679,17 @@ function mbf::git_extract::run() {
 
     # 6. Export patches & apply with `git am --3way`
     local patch_file=""
-    if ! mbf::exec::tmpfile patch_file; then
-        mbf::log::error "Failed to create temporary patch file"
-        MBF_DRYRUN="$prev_dryrun"
-        return 1
-    fi
-
-    local -a fp_args=()
-    if [ "$first_parent" -eq 1 ]; then
-        fp_args=(log --reverse --first-parent -m --root --pretty=email --patch --binary --full-index --stat)
-        [ "$replay_mode" == "range" ] && fp_args+=("$replay_expr") || fp_args+=("$end_sha")
-    else
-        fp_args=(format-patch --binary --stdout)
-        [ "$replay_mode" == "range" ] && fp_args+=("$replay_expr") || fp_args+=(--root "$end_sha")
-    fi
-    [ "${#pathspecs[@]}" -gt 0 ] && fp_args+=(-- "${pathspecs[@]}")
+    mbf::exec::tmpfile patch_file || { mbf::log::error "Failed to create temporary patch file"; return 1; }
 
     mbf::log::info "Exporting patches from ${source_repo} (branch: ${branch}, ${replay_expr})..."
-    local export_rc=0
-    git -C "$source_repo" "${fp_args[@]}" > "$patch_file" || export_rc=$?
-    if [ "$export_rc" -ne 0 ]; then
-        mbf::log::error "Failed to generate patches from ${source_repo} (exit ${export_rc})"
-        MBF_DRYRUN="$prev_dryrun"
-        return 1
-    fi
+    _mbf_git_extract_export_patches "$source_repo" "$patch_file" "$replay_mode" "$replay_expr" "$end_sha" "$first_parent" ${pathspecs[@]+"${pathspecs[@]}"} || return 1
 
     if [ ! -s "$patch_file" ]; then
         mbf::log::warn "No patchable commits found in range (${replay_expr})."
-        MBF_DRYRUN="$prev_dryrun"
         return 0
     fi
 
-    local apply_rc=0
-    _mbf_git_extract_apply_patches "$target_repo" "$patch_file" "$preserve_dates" "$allow_empty" "$skip_failed" || apply_rc=$?
-    MBF_DRYRUN="$prev_dryrun"
-    return "$apply_rc"
+    _mbf_git_extract_apply_patches "$target_repo" "$patch_file" "$preserve_dates" "$allow_empty" "$skip_failed"
 }
 
 # CLI entrypoint for `mbf git_extract` (invoked dynamically by `bin/mbf`).
@@ -733,13 +708,11 @@ function mbf::git_extract::cli() {
             local cword="${1:-2}"
             shift 1 2>/dev/null || true
             local -a words=("$@")
-            local cur="${words[$cword]:-}"
-            local prev="${words[$((cword - 1))]:-}"
-            local subcmd="${words[2]:-}"
+            local cur="${words[$cword]:-}" prev="${words[$((cword - 1))]:-}" subcmd="${words[2]:-}"
             if [ "$cword" -eq 2 ]; then
                 compgen -W "run preview" -- "$cur"
             elif [ "$prev" == "--base" ]; then
-                compgen -W "all start touched" -- "$cur"
+                compgen -W "start all touched none" -- "$cur"
             elif [[ "$cur" == -* ]] && [ "$subcmd" == "run" ]; then
                 compgen -W "-s --source -t --target -f --start -e --end -p --path -x --exclude --base --only-new --force --stop-on-fail --first-parent --preserve-dates --allow-empty --name --email --no-prompt -n --dry-run -h --help" -- "$cur"
             elif [[ "$cur" == -* ]] && [ "$subcmd" == "preview" ]; then
