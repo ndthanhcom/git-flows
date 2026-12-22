@@ -371,11 +371,11 @@ function test_only_new_exclude_and_force() {
     assert_file_exists "${dst_exc}/mod.txt"
     assert_file_not_exists "${dst_exc}/core.txt"
 
-    # 3. --force: bypasses pre-flight check and proceeds to git am (which hits patch conflict on blank repo)
+    # 3. --force --stop-on-fail: bypasses pre-flight check and stops at git am conflict
     local out rc=0
-    out="$(mbf::git_extract::run --force --name "T" --email "t@e.com" --no-prompt "$src" "$dst_force" "$c3" 2>&1)" || rc=$?
-    assert_eq "1" "$rc" "--force should bypass pre-flight and fail at git am"
-    assert_contains "$out" "Patch conflict encountered" "--force should reach git am instead of pre-flight block"
+    out="$(mbf::git_extract::run --force --stop-on-fail --name "T" --email "t@e.com" --no-prompt "$src" "$dst_force" "$c3" 2>&1)" || rc=$?
+    assert_eq "1" "$rc" "--force --stop-on-fail should bypass pre-flight and fail at git am"
+    assert_contains "$out" "Patch conflict encountered" "--force --stop-on-fail should reach git am instead of pre-flight block"
 }
 
 function test_mid_history_defaults_to_base_start_on_blank_repo() {
@@ -503,6 +503,44 @@ function test_binary_file_and_off_branch_warning() {
     cmp -s "${src}/blob.bin" "${dst}/blob.bin" || true
 }
 
+function test_skip_failed_ignores_conflicting_patches_and_continues() {
+    # shellcheck disable=SC1091
+    source "${MBF_HOME}/framework.sh"
+    mbf::use git_extract
+
+    local work src dst
+    mbf::exec::tmpdir work
+    src="${work}/src"
+    dst="${work}/dst-skip"
+    _make_sample_repo "$src"
+
+    # c3 modifies pre-existing core.txt (will fail on blank repo with --force);
+    # c4 adds ok1.txt (clean), c5 modifies core.txt again (will fail), c6 adds ok2.txt (clean)
+    local c3
+    c3="$(git -C "$src" rev-parse HEAD)"
+
+    printf 'ok1\n' > "${src}/ok1.txt"
+    git -C "$src" add ok1.txt
+    git -C "$src" commit -q -m "c4: add ok1"
+
+    printf 'core v3\n' >> "${src}/core.txt"
+    git -C "$src" add core.txt
+    git -C "$src" commit -q -m "c5: edit core again"
+
+    printf 'ok2\n' > "${src}/ok2.txt"
+    git -C "$src" add ok2.txt
+    git -C "$src" commit -q -m "c6: add ok2"
+
+    local out
+    out="$(mbf::git_extract::run --force --name "T" --email "t@e.com" --no-prompt "$src" "$dst" "$c3" 2>&1)"
+    assert_contains "$out" "Skipping failed patch" "should skip failed patches by default"
+    assert_contains "$out" "skipped 2 failed patch(es)" "should report 2 skipped patches (c3 and c5)"
+    assert_eq "2" "$(git -C "$dst" rev-list --count HEAD)" "the 2 clean commits (c4 and c6) should be applied"
+    assert_file_exists "${dst}/ok1.txt"
+    assert_file_exists "${dst}/ok2.txt"
+    assert_file_not_exists "${dst}/core.txt"
+}
+
 function test_patch_conflict_reports_recovery_instructions() {
     # shellcheck disable=SC1091
     source "${MBF_HOME}/framework.sh"
@@ -525,8 +563,8 @@ function test_patch_conflict_reports_recovery_instructions() {
 
     local c3 out rc=0
     c3="$(git -C "$src" rev-parse HEAD)"
-    out="$(mbf::git_extract::run --no-prompt "$src" "$dst" "$c3" "$c3" 2>&1)" || rc=$?
-    assert_eq "1" "$rc" "patch conflict should return 1"
+    out="$(mbf::git_extract::run --stop-on-fail --no-prompt "$src" "$dst" "$c3" "$c3" 2>&1)" || rc=$?
+    assert_eq "1" "$rc" "patch conflict with --stop-on-fail should return 1"
     assert_contains "$out" "am --continue" "should print am --continue recovery instruction"
     assert_contains "$out" "am --abort" "should print am --abort recovery instruction"
 }
@@ -601,6 +639,7 @@ function test_cli_helper_and_completion() {
     assert_contains "$flags" "--only-new" "completion should include --only-new"
     assert_contains "$flags" "--exclude" "completion should include --exclude"
     assert_contains "$flags" "--force" "completion should include --force"
+    assert_contains "$flags" "--stop-on-fail" "completion should include --stop-on-fail"
     assert_contains "$flags" "--path" "completion should include --path"
 
     base_opts="$(mbf::git_extract::cli --complete 4 mbf git_extract run --base "")"

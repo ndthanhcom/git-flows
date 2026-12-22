@@ -259,6 +259,66 @@ function _mbf_git_extract_seed_base() {
     fi
 }
 
+# Apply a patch mailbox to `<target_repo>` via `git am --3way`.
+# When `<skip_failed>` is 1, automatically skips any patch that fails to apply
+# (`git am --skip`) and continues with the remaining patches.
+# Usage: _mbf_git_extract_apply_patches <target_repo> <patch_file> <preserve_dates> <allow_empty> <skip_failed>
+function _mbf_git_extract_apply_patches() {
+    local target_repo="$1" patch_file="$2" preserve_dates="$3" allow_empty="$4" skip_failed="$5"
+
+    local -a am_args=(am --3way)
+    [ "$preserve_dates" -eq 1 ] && am_args+=(--committer-date-is-author-date)
+    if git am -h 2>&1 | grep -q -- '--empty'; then
+        [ "$allow_empty" -eq 1 ] && am_args+=(--empty=keep) || am_args+=(--empty=drop)
+    fi
+
+    mbf::log::info "Applying patches to ${target_repo}..."
+    if git -C "$target_repo" "${am_args[@]}" < "$patch_file"; then
+        mbf::log::ok "Extracted commits cleanly into ${target_repo}."
+        return 0
+    fi
+
+    if [ "$skip_failed" -eq 0 ]; then
+        mbf::log::error "Patch conflict encountered in ${target_repo}."
+        mbf::log::info "Resolve the conflicts, then run:"
+        mbf::log::info "  git -C \"${target_repo}\" add <resolved-files>"
+        mbf::log::info "  git -C \"${target_repo}\" am --continue"
+        mbf::log::info "Or abort with:"
+        mbf::log::info "  git -C \"${target_repo}\" am --abort"
+        return 1
+    fi
+
+    local rebase_dir=""
+    rebase_dir="$(git -C "$target_repo" rev-parse --git-path rebase-apply 2>/dev/null || true)"
+    [ -n "$rebase_dir" ] && [ ! -d "$rebase_dir" ] && rebase_dir="${target_repo}/${rebase_dir}"
+    if [ -z "$rebase_dir" ] || [ ! -d "$rebase_dir" ]; then
+        mbf::log::error "git am failed without an active rebase-apply session in ${target_repo}."
+        return 1
+    fi
+
+    local skipped=0 cur_next="" prev_next="" subject=""
+    while [ -d "$rebase_dir" ]; do
+        cur_next="$(cat "${rebase_dir}/next" 2>/dev/null || true)"
+        if [ -n "$prev_next" ] && [ "$cur_next" == "$prev_next" ]; then
+            mbf::log::error "git am --skip did not advance past patch #${cur_next}; aborting."
+            git -C "$target_repo" am --abort 2>/dev/null || true
+            return 1
+        fi
+        prev_next="$cur_next"
+
+        subject="$(head -n 1 "${rebase_dir}/msg-clean" 2>/dev/null || true)"
+        mbf::log::warn "Skipping failed patch #${cur_next:-?}: ${subject:-<unknown>}"
+        skipped=$((skipped + 1))
+
+        if git -C "$target_repo" am --skip; then
+            break
+        fi
+    done
+
+    mbf::log::ok "Extracted commits into ${target_repo} (skipped ${skipped} failed patch(es))."
+    return 0
+}
+
 # Print usage instructions for `mbf::git_extract::run`.
 function _mbf_git_extract_usage() {
     cat <<'EOF'
@@ -286,6 +346,7 @@ Options:
                              touched = snapshot only pre-existing touched files at <start>^
       --only-new           Exclude files that existed before <start-commit>
       --force              Bypass default --base start and run `git am` directly
+      --stop-on-fail       Stop on the first failed patch instead of skipping it (default: skip failed patches)
       --first-parent       Follow only first-parent commits (linearize merge commits)
       --preserve-dates     Set committer date to author date
       --allow-empty        Preserve empty commits instead of dropping them
@@ -369,7 +430,7 @@ function mbf::git_extract::run() {
     local source_repo="" target_repo="" start_commit="" end_commit=""
     local user_name="${MBF_GIT_EXTRACT_USER_NAME:-}"
     local user_email="${MBF_GIT_EXTRACT_USER_EMAIL:-}"
-    local base_mode="" only_new=0 force=0
+    local base_mode="" only_new=0 force=0 skip_failed=1
     local first_parent=0 preserve_dates=0 allow_empty=0 no_prompt=0
     local local_dryrun="${MBF_DRYRUN:-0}"
     local -a paths=() excludes=() positional=()
@@ -394,6 +455,7 @@ function mbf::git_extract::run() {
             --base=*)         base_mode="${1#*=}"; shift 1 ;;
             --only-new)       only_new=1; shift 1 ;;
             --force)          force=1; shift 1 ;;
+            --stop-on-fail)   skip_failed=0; shift 1 ;;
             --first-parent)   first_parent=1; shift 1 ;;
             --preserve-dates) preserve_dates=1; shift 1 ;;
             --allow-empty)    allow_empty=1; shift 1 ;;
@@ -587,27 +649,10 @@ function mbf::git_extract::run() {
         return 0
     fi
 
-    local -a am_args=(am --3way)
-    [ "$preserve_dates" -eq 1 ] && am_args+=(--committer-date-is-author-date)
-    if git am -h 2>&1 | grep -q -- '--empty'; then
-        [ "$allow_empty" -eq 1 ] && am_args+=(--empty=keep) || am_args+=(--empty=drop)
-    fi
-
-    mbf::log::info "Applying patches to ${target_repo}..."
-    if git -C "$target_repo" "${am_args[@]}" < "$patch_file"; then
-        mbf::log::ok "Extracted commits cleanly into ${target_repo}."
-        MBF_DRYRUN="$prev_dryrun"
-        return 0
-    else
-        mbf::log::error "Patch conflict encountered in ${target_repo}."
-        mbf::log::info "Resolve the conflicts, then run:"
-        mbf::log::info "  git -C \"${target_repo}\" add <resolved-files>"
-        mbf::log::info "  git -C \"${target_repo}\" am --continue"
-        mbf::log::info "Or abort with:"
-        mbf::log::info "  git -C \"${target_repo}\" am --abort"
-        MBF_DRYRUN="$prev_dryrun"
-        return 1
-    fi
+    local apply_rc=0
+    _mbf_git_extract_apply_patches "$target_repo" "$patch_file" "$preserve_dates" "$allow_empty" "$skip_failed" || apply_rc=$?
+    MBF_DRYRUN="$prev_dryrun"
+    return "$apply_rc"
 }
 
 # CLI entrypoint for `mbf git_extract` (invoked dynamically by `bin/mbf`).
@@ -634,7 +679,7 @@ function mbf::git_extract::cli() {
             elif [ "$prev" == "--base" ]; then
                 compgen -W "all start touched" -- "$cur"
             elif [[ "$cur" == -* ]] && [ "$subcmd" == "run" ]; then
-                compgen -W "-s --source -t --target -f --start -e --end -p --path -x --exclude --base --only-new --force --first-parent --preserve-dates --allow-empty --name --email --no-prompt -n --dry-run -h --help" -- "$cur"
+                compgen -W "-s --source -t --target -f --start -e --end -p --path -x --exclude --base --only-new --force --stop-on-fail --first-parent --preserve-dates --allow-empty --name --email --no-prompt -n --dry-run -h --help" -- "$cur"
             elif [[ "$cur" == -* ]] && [ "$subcmd" == "preview" ]; then
                 compgen -W "-p --path -x --exclude --first-parent -h --help" -- "$cur"
             elif [ "$cword" -le 4 ] && [[ "$subcmd" =~ ^(run|preview)$ ]]; then
